@@ -26,7 +26,10 @@ import androidx.compose.ui.viewinterop.AndroidView
 import com.google.android.gms.ads.AdRequest
 import com.google.android.gms.ads.AdSize
 import com.google.android.gms.ads.AdView
+import com.google.android.gms.ads.FullScreenContentCallback
+import com.google.android.gms.ads.LoadAdError
 import com.google.android.gms.ads.MobileAds
+import com.google.android.gms.ads.appopen.AppOpenAd
 import com.google.android.gms.auth.GoogleAuthUtil
 import com.google.android.gms.auth.api.signin.GoogleSignIn
 import com.google.android.gms.auth.api.signin.GoogleSignInOptions
@@ -60,12 +63,22 @@ private const val STORAGE_FILE = "transactions_data.json"
 private const val PREFS_NAME = "ql_thuchi_prefs"
 private const val KEY_SHEET_ID = "google_sheet_id"
 private const val SHEETS_SCOPE = "https://www.googleapis.com/auth/spreadsheets"
-private const val TEST_BANNER_AD_UNIT_ID = "ca-app-pub-3940256099942544/6300978111"
+
+// Thay 2 mã ID test dưới đây bằng Ad Unit ID thật từ AdMob khi phát hành
+private const val AD_UNIT_APP_OPEN = "ca-app-pub-3940256099942544/9257395921"
+private const val AD_UNIT_BANNER = "ca-app-pub-3940256099942544/6300978111"
 
 private const val TAB_SUMMARY = 0
 private const val TAB_INCOME = 1
 private const val TAB_EXPENSE = 2
 private const val TAB_SHEET = 3
+
+private val EmeraldPrimary = Color(0xFF0D8A53)
+private val EmeraldDark = Color(0xFF06683D)
+private val ExpenseRed = Color(0xFFE11D48)
+private val SheetBlue = Color(0xFF1D4ED8)
+private val SlateDark = Color(0xFF0F172A)
+private val SurfaceBg = Color(0xFFF4F7F6)
 
 fun formatVnd(amount: Long): String {
     val nf = NumberFormat.getNumberInstance(Locale("vi", "VN"))
@@ -108,7 +121,6 @@ fun loadTransactions(context: Context): List<TransactionItem> {
         emptyList()
     }
 }
-
 fun saveTransactions(context: Context, list: List<TransactionItem>) {
     try {
         val arr = JSONArray()
@@ -240,7 +252,6 @@ fun parseImportedText(raw: String): List<TransactionItem> {
             )
         }
     }
-
     return trimmed.lines()
         .filter { it.isNotBlank() }
         .dropWhile { it.lowercase(Locale.getDefault()).startsWith("ngay,") }
@@ -267,18 +278,42 @@ fun parseImportedText(raw: String): List<TransactionItem> {
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        MobileAds.initialize(this) {}
+
+        // Khởi tạo AdMob và tự động chạy App Open Ad ngay khi mở ứng dụng
+        MobileAds.initialize(this) {
+            loadAndShowAppOpenAd()
+        }
+
         setContent {
             MaterialTheme(
                 colorScheme = lightColorScheme(
-                    primary = Color(0xFF0D8A53),
-                    background = Color(0xFFF4F7F6),
+                    primary = EmeraldPrimary,
+                    background = SurfaceBg,
                     surface = Color.White
                 )
             ) {
                 FinanceAppScreen()
             }
         }
+    }
+
+    private fun loadAndShowAppOpenAd() {
+        val request = AdRequest.Builder().build()
+        AppOpenAd.load(
+            this,
+            AD_UNIT_APP_OPEN,
+            request,
+            object : AppOpenAd.AppOpenAdLoadCallback() {
+                override fun onAdLoaded(ad: AppOpenAd) {
+                    ad.fullScreenContentCallback = object : FullScreenContentCallback() {}
+                    ad.show(this@MainActivity)
+                }
+
+                override fun onAdFailedToLoad(error: LoadAdError) {
+                    // Bỏ qua nếu chưa tải được quảng cáo để người dùng vào app bình thường
+                }
+            }
+        )
     }
 }
 
@@ -318,16 +353,18 @@ fun FinanceAppScreen() {
                 "Đã đăng nhập Google."
             }
         } else {
-            statusText = "Đã hủy hoặc chưa hoàn tất đăng nhập Google."
+            statusText = "Chưa hoàn tất đăng nhập Google (kiểm tra SHA-1 / OAuth Client ID)."
         }
     }
 
+    // Form Thu (+)
     var incCategory by remember { mutableStateOf("Lương") }
     var incAmount by remember { mutableStateOf("") }
     var incPayment by remember { mutableStateOf("Chuyển khoản") }
     var incDesc by remember { mutableStateOf("") }
     var incNote by remember { mutableStateOf("") }
 
+    // Form Chi (-)
     var expCategory by remember { mutableStateOf("Ăn uống") }
     var expAmount by remember { mutableStateOf("") }
     var expPayment by remember { mutableStateOf("Tiền mặt") }
@@ -356,7 +393,6 @@ fun FinanceAppScreen() {
             }
         }
     }
-
     val createFileLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.CreateDocument("*/*")
     ) { uri: Uri? ->
@@ -390,9 +426,9 @@ fun FinanceAppScreen() {
     }
 
     Scaffold(
-        containerColor = Color(0xFFF4F7F6),
+        containerColor = SurfaceBg,
         bottomBar = {
-            AdMobBannerView(adUnitId = TEST_BANNER_AD_UNIT_ID)
+            AdMobBannerView(adUnitId = AD_UNIT_BANNER)
         }
     ) { innerPadding ->
         LazyColumn(
@@ -407,16 +443,17 @@ fun FinanceAppScreen() {
                     "Quản Lý Thu Chi Hằng Ngày",
                     fontSize = 20.sp,
                     fontWeight = FontWeight.Bold,
-                    color = Color(0xFF0F172A)
+                    color = SlateDark
                 )
                 Text(
                     statusText,
                     fontSize = 12.sp,
-                    color = Color(0xFF0D8A53),
+                    color = EmeraldPrimary,
                     fontWeight = FontWeight.Medium
                 )
             }
 
+            // Thanh 4 tab chức năng: Tổng hợp | Thu (+) | Chi (-) | Sheet
             item {
                 Row(
                     horizontalArrangement = Arrangement.spacedBy(6.dp),
@@ -425,28 +462,28 @@ fun FinanceAppScreen() {
                     TabButton(
                         text = "Tổng hợp",
                         selected = selectedTab == TAB_SUMMARY,
-                        activeColor = Color(0xFF0F172A),
+                        activeColor = EmeraldPrimary,
                         onClick = { selectedTab = TAB_SUMMARY },
                         modifier = Modifier.weight(1f)
                     )
                     TabButton(
                         text = "Thu (${incomeList.size})",
                         selected = selectedTab == TAB_INCOME,
-                        activeColor = Color(0xFF0D8A53),
+                        activeColor = EmeraldDark,
                         onClick = { selectedTab = TAB_INCOME },
                         modifier = Modifier.weight(1f)
                     )
                     TabButton(
                         text = "Chi (${expenseList.size})",
                         selected = selectedTab == TAB_EXPENSE,
-                        activeColor = Color(0xFFE11D48),
+                        activeColor = ExpenseRed,
                         onClick = { selectedTab = TAB_EXPENSE },
                         modifier = Modifier.weight(1f)
                     )
                     TabButton(
                         text = "Sheet",
                         selected = selectedTab == TAB_SHEET,
-                        activeColor = Color(0xFF1D4ED8),
+                        activeColor = SheetBlue,
                         onClick = { selectedTab = TAB_SHEET },
                         modifier = Modifier.weight(1f)
                     )
@@ -456,19 +493,26 @@ fun FinanceAppScreen() {
             when (selectedTab) {
                 TAB_SUMMARY -> {
                     item {
-                        KpiCard("TỔNG THU NHẬP", formatVnd(totalIncome), Color(0xFF0D8A53), Color.White)
+                        KpiCard("SỐ DƯ HIỆN TẠI", formatVnd(balance), Color.White, EmeraldPrimary)
                     }
                     item {
-                        KpiCard("TỔNG CHI TIÊU", formatVnd(totalExpense), Color(0xFFE11D48), Color.White)
-                    }
-                    item {
-                        KpiCard("SỐ DƯ HIỆN TẠI", formatVnd(balance), Color.White, Color(0xFF0D8A53))
+                        Row(
+                            horizontalArrangement = Arrangement.spacedBy(10.dp),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Box(modifier = Modifier.weight(1f)) {
+                                KpiCard("TỔNG THU", formatVnd(totalIncome), EmeraldPrimary, Color.White)
+                            }
+                            Box(modifier = Modifier.weight(1f)) {
+                                KpiCard("TỔNG CHI", formatVnd(totalExpense), ExpenseRed, Color.White)
+                            }
+                        }
                     }
                     item {
                         KpiCard(
                             "TỶ LỆ TÍCH LŨY",
                             String.format(Locale("vi", "VN"), "%.1f%%", savingRate),
-                            Color(0xFF0F172A),
+                            SlateDark,
                             Color.White
                         )
                     }
@@ -513,15 +557,14 @@ fun FinanceAppScreen() {
                         }
                     }
                 }
-
                 TAB_INCOME -> {
                     item {
-                        KpiCard("TỔNG THU RIÊNG", formatVnd(totalIncome), Color.White, Color(0xFF0D8A53))
+                        KpiCard("TỔNG THU RIÊNG", formatVnd(totalIncome), Color.White, EmeraldPrimary)
                     }
                     item {
                         EntryCard(
                             title = "Thêm Khoản Thu Mới (+)",
-                            accentColor = Color(0xFF0D8A53),
+                            accentColor = EmeraldPrimary,
                             category = incCategory,
                             onCategoryChange = { incCategory = it },
                             amount = incAmount,
@@ -563,12 +606,12 @@ fun FinanceAppScreen() {
 
                 TAB_EXPENSE -> {
                     item {
-                        KpiCard("TỔNG CHI RIÊNG", formatVnd(totalExpense), Color.White, Color(0xFFE11D48))
+                        KpiCard("TỔNG CHI RIÊNG", formatVnd(totalExpense), Color.White, ExpenseRed)
                     }
                     item {
                         EntryCard(
                             title = "Thêm Khoản Chi Mới (-)",
-                            accentColor = Color(0xFFE11D48),
+                            accentColor = ExpenseRed,
                             category = expCategory,
                             onCategoryChange = { expCategory = it },
                             amount = expAmount,
@@ -610,16 +653,30 @@ fun FinanceAppScreen() {
 
                 TAB_SHEET -> {
                     item {
-                        Card(shape = RoundedCornerShape(16.dp), colors = CardDefaults.cardColors(containerColor = Color.White)) {
-                            Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                                Text("Liên Kết Google Tài Khoản & Google Sheet", fontWeight = FontWeight.Bold, fontSize = 16.sp)
+                        Card(
+                            shape = RoundedCornerShape(16.dp),
+                            colors = CardDefaults.cardColors(containerColor = Color.White)
+                        ) {
+                            Column(
+                                modifier = Modifier.padding(16.dp),
+                                verticalArrangement = Arrangement.spacedBy(10.dp)
+                            ) {
                                 Text(
-                                    if (googleEmail.isNotBlank()) "Tài khoản: $googleEmail" else "Chưa đăng nhập tài khoản Google",
+                                    "Liên Kết Google & Lưu Trên Google Sheet",
+                                    fontWeight = FontWeight.Bold,
+                                    fontSize = 16.sp
+                                )
+                                Text(
+                                    if (googleEmail.isNotBlank()) "Tài khoản: $googleEmail"
+                                    else "Chưa đăng nhập tài khoản Google",
                                     fontSize = 12.sp,
-                                    color = if (googleEmail.isNotBlank()) Color(0xFF0D8A53) else Color(0xFF64748B)
+                                    color = if (googleEmail.isNotBlank()) EmeraldPrimary else Color(0xFF64748B)
                                 )
 
-                                Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                                Row(
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                    modifier = Modifier.fillMaxWidth()
+                                ) {
                                     Button(
                                         onClick = { googleSignInLauncher.launch(googleSignInClient.signInIntent) },
                                         modifier = Modifier.weight(1f)
@@ -644,7 +701,7 @@ fun FinanceAppScreen() {
                                     value = spreadsheetId,
                                     onValueChange = { spreadsheetId = it },
                                     label = { Text("Google Spreadsheet ID") },
-                                    placeholder = { Text("Dán ID từ URL Google Sheet") },
+                                    placeholder = { Text("Dán ID từ link Google Sheet") },
                                     singleLine = true,
                                     modifier = Modifier.fillMaxWidth()
                                 )
@@ -677,12 +734,15 @@ fun FinanceAppScreen() {
                                             )
                                             isSyncing = false
                                             statusText = res.fold(
-                                                onSuccess = { count -> "Đã lưu/đồng bộ $count giao dịch lên Google Sheet." },
+                                                onSuccess = { count -> "Đã lưu $count giao dịch lên Google Sheet." },
                                                 onFailure = { err -> err.message ?: "Đồng bộ Google Sheet thất bại." }
                                             )
                                         }
                                     },
-                                    colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF1D4ED8), contentColor = Color.White),
+                                    colors = ButtonDefaults.buttonColors(
+                                        containerColor = SheetBlue,
+                                        contentColor = Color.White
+                                    ),
                                     modifier = Modifier.fillMaxWidth()
                                 ) {
                                     Text(if (isSyncing) "Đang đồng bộ..." else "Đồng bộ dữ liệu lên Google Sheet")
@@ -692,20 +752,22 @@ fun FinanceAppScreen() {
                     }
                 }
             }
-
             if (selectedTab != TAB_SHEET) {
                 item {
                     val sectionTitle = when (selectedTab) {
                         TAB_INCOME -> "Danh Sách Thu Riêng"
                         TAB_EXPENSE -> "Danh Sách Chi Riêng"
-                        else -> "Danh Sách Giao Dịch Tổng Hợp"
+                        else -> "Giao Dịch Gần Đây"
                     }
-                    Text(sectionTitle, fontWeight = FontWeight.Bold, fontSize = 15.sp, color = Color(0xFF0F172A))
+                    Text(sectionTitle, fontWeight = FontWeight.Bold, fontSize = 15.sp, color = SlateDark)
                 }
 
                 if (displayedList.isEmpty()) {
                     item {
-                        Card(shape = RoundedCornerShape(14.dp), colors = CardDefaults.cardColors(containerColor = Color.White)) {
+                        Card(
+                            shape = RoundedCornerShape(14.dp),
+                            colors = CardDefaults.cardColors(containerColor = Color.White)
+                        ) {
                             Text(
                                 "Chưa có giao dịch nào trong mục này.",
                                 modifier = Modifier.padding(16.dp),
@@ -716,9 +778,14 @@ fun FinanceAppScreen() {
                     }
                 } else {
                     items(displayedList, key = { it.id }) { item ->
-                        Card(shape = RoundedCornerShape(14.dp), colors = CardDefaults.cardColors(containerColor = Color.White)) {
+                        Card(
+                            shape = RoundedCornerShape(14.dp),
+                            colors = CardDefaults.cardColors(containerColor = Color.White)
+                        ) {
                             Row(
-                                modifier = Modifier.fillMaxWidth().padding(14.dp),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(14.dp),
                                 horizontalArrangement = Arrangement.SpaceBetween,
                                 verticalAlignment = Alignment.CenterVertically
                             ) {
@@ -736,7 +803,7 @@ fun FinanceAppScreen() {
                                 Text(
                                     text = "${if (item.isIncome) "+" else "-"}${formatVnd(item.amount)}",
                                     fontWeight = FontWeight.Bold,
-                                    color = if (item.isIncome) Color(0xFF0D8A53) else Color(0xFFE11D48)
+                                    color = if (item.isIncome) EmeraldPrimary else ExpenseRed
                                 )
                                 TextButton(onClick = {
                                     transactions = transactions.filterNot { it.id == item.id }
@@ -819,7 +886,10 @@ fun EntryCard(
     buttonText: String,
     onSave: () -> Unit
 ) {
-    Card(shape = RoundedCornerShape(16.dp), colors = CardDefaults.cardColors(containerColor = Color.White)) {
+    Card(
+        shape = RoundedCornerShape(16.dp),
+        colors = CardDefaults.cardColors(containerColor = Color.White)
+    ) {
         Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
             Text(title, fontWeight = FontWeight.Bold, fontSize = 16.sp, color = accentColor)
             OutlinedTextField(
@@ -867,7 +937,6 @@ fun EntryCard(
         }
     }
 }
-
 @Composable
 fun KpiCard(title: String, value: String, valueColor: Color, bgColor: Color) {
     Card(
@@ -884,7 +953,7 @@ fun KpiCard(title: String, value: String, valueColor: Color, bgColor: Color) {
             )
             Text(
                 value,
-                fontSize = 22.sp,
+                fontSize = 20.sp,
                 fontWeight = FontWeight.Bold,
                 color = valueColor,
                 modifier = Modifier.padding(top = 4.dp)
