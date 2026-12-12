@@ -6,12 +6,12 @@ plugins {
 
 android {
     namespace = "com.quanly.thuchi"
-    compileSdk = 34
+    compileSdk = 35
 
     defaultConfig {
         applicationId = "com.quanly.thuchi"
         minSdk = 24
-        targetSdk = 34
+        targetSdk = 35
         versionCode = 1
         versionName = "1.0"
     }
@@ -40,4 +40,11 @@ dependencies {
     implementation(platform("androidx.compose:compose-bom:2024.09.00"))
     implementation("androidx.compose.ui:ui")
     implementation("androidx.compose.material3:material3")
+
+    // Quảng cáo Google AdMob
+    implementation("com.google.android.gms:play-services-ads:23.0.0")
+
+    // Đăng nhập Google & gọi Google Sheets REST API
+    implementation("com.google.android.gms:play-services-auth:21.2.0")
+    implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.8.1")
 }
