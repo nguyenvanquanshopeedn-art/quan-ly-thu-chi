@@ -41,10 +41,10 @@ dependencies {
     implementation("androidx.compose.ui:ui")
     implementation("androidx.compose.material3:material3")
 
-    // Quảng cáo Google AdMob
+    // Quảng cáo Google AdMob (App Open Ad + Banner Ad)
     implementation("com.google.android.gms:play-services-ads:23.0.0")
 
-    // Đăng nhập Google & gọi Google Sheets REST API
+    // Đăng nhập Google & gọi Google Sheets API v4
     implementation("com.google.android.gms:play-services-auth:21.2.0")
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.8.1")
 }
