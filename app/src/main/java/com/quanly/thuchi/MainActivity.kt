@@ -1,5 +1,6 @@
 package com.quanly.thuchi
 
+import android.app.Activity
 import android.content.Context
 import android.net.Uri
 import android.os.Bundle
@@ -21,13 +22,28 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.viewinterop.AndroidView
+import com.google.android.gms.ads.AdRequest
+import com.google.android.gms.ads.AdSize
+import com.google.android.gms.ads.AdView
+import com.google.android.gms.ads.MobileAds
+import com.google.android.gms.auth.GoogleAuthUtil
+import com.google.android.gms.auth.api.signin.GoogleSignIn
+import com.google.android.gms.auth.api.signin.GoogleSignInOptions
+import com.google.android.gms.common.api.Scope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
+import java.net.HttpURLConnection
+import java.net.URL
 import java.text.NumberFormat
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import kotlin.math.abs
 
 data class TransactionItem(
     val id: Long,
@@ -41,10 +57,26 @@ data class TransactionItem(
 )
 
 private const val STORAGE_FILE = "transactions_data.json"
+private const val PREFS_NAME = "ql_thuchi_prefs"
+private const val KEY_SHEET_ID = "google_sheet_id"
+private const val SHEETS_SCOPE = "https://www.googleapis.com/auth/spreadsheets"
+private const val TEST_BANNER_AD_UNIT_ID = "ca-app-pub-3940256099942544/6300978111"
+
+private const val TAB_SUMMARY = 0
+private const val TAB_INCOME = 1
+private const val TAB_EXPENSE = 2
+private const val TAB_SHEET = 3
 
 fun formatVnd(amount: Long): String {
     val nf = NumberFormat.getNumberInstance(Locale("vi", "VN"))
     return "${nf.format(amount)} ₫"
+}
+
+fun todayStr(): String = SimpleDateFormat("yyyy-MM-dd", Locale.getDefault()).format(Date())
+
+fun parseCleanAmount(raw: String): Long {
+    val digitsOnly = raw.replace(Regex("[^0-9-]"), "")
+    return digitsOnly.toLongOrNull()?.let { abs(it) } ?: 0L
 }
 
 fun loadTransactions(context: Context): List<TransactionItem> {
@@ -54,14 +86,18 @@ fun loadTransactions(context: Context): List<TransactionItem> {
         val arr = JSONArray(file.readText(Charsets.UTF_8))
         (0 until arr.length()).mapNotNull { i ->
             val obj = arr.optJSONObject(i) ?: return@mapNotNull null
-            val amount = obj.optLong("amount", 0L)
+            val amount = parseCleanAmount(obj.opt("amount")?.toString() ?: "0")
             val desc = obj.optString("desc", "").trim()
             if (amount <= 0L || desc.isEmpty()) return@mapNotNull null
+            val isInc = when {
+                obj.has("isIncome") -> obj.optBoolean("isIncome", false)
+                else -> obj.optString("type", "expense") == "income"
+            }
             TransactionItem(
                 id = obj.optLong("id", System.currentTimeMillis() + i),
                 date = obj.optString("date", todayStr()),
-                isIncome = obj.optBoolean("isIncome", false),
-                category = obj.optString("category", "Khác"),
+                isIncome = isInc,
+                category = obj.optString("category", if (isInc) "Lương" else "Ăn uống"),
                 amount = amount,
                 payment = obj.optString("payment", "Chuyển khoản"),
                 desc = desc,
@@ -77,24 +113,93 @@ fun saveTransactions(context: Context, list: List<TransactionItem>) {
     try {
         val arr = JSONArray()
         list.forEach { item ->
-            val obj = JSONObject().apply {
+            arr.put(JSONObject().apply {
                 put("id", item.id)
                 put("date", item.date)
                 put("isIncome", item.isIncome)
+                put("type", if (item.isIncome) "income" else "expense")
                 put("category", item.category)
                 put("amount", item.amount)
                 put("payment", item.payment)
                 put("desc", item.desc)
                 put("note", item.note)
-            }
-            arr.put(obj)
+            })
         }
         File(context.filesDir, STORAGE_FILE).writeText(arr.toString(2), Charsets.UTF_8)
     } catch (_: Exception) {
     }
 }
 
-fun todayStr(): String = SimpleDateFormat("yyyy-MM-dd", Locale.getDefault()).format(Date())
+fun loadSavedSheetId(context: Context): String {
+    return context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        .getString(KEY_SHEET_ID, "") ?: ""
+}
+
+fun saveSheetId(context: Context, sheetId: String) {
+    context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        .edit()
+        .putString(KEY_SHEET_ID, sheetId.trim())
+        .apply()
+}
+
+suspend fun appendTransactionsToGoogleSheet(
+    context: Context,
+    email: String,
+    spreadsheetId: String,
+    items: List<TransactionItem>
+): Result<Int> = withContext(Dispatchers.IO) {
+    try {
+        if (spreadsheetId.isBlank()) {
+            return@withContext Result.failure(IllegalArgumentException("Chưa nhập Spreadsheet ID của Google Sheet."))
+        }
+        if (items.isEmpty()) {
+            return@withContext Result.failure(IllegalArgumentException("Không có giao dịch nào để đồng bộ."))
+        }
+        val token = GoogleAuthUtil.getToken(context, email, "oauth2:$SHEETS_SCOPE")
+        val rows = JSONArray().apply {
+            items.forEach { t ->
+                put(JSONArray().apply {
+                    put(t.date)
+                    put(if (t.isIncome) "Thu nhập" else "Chi tiêu")
+                    put(t.category)
+                    put(t.amount)
+                    put(t.payment)
+                    put(t.desc)
+                    put(t.note)
+                })
+            }
+        }
+        val payload = JSONObject().apply {
+            put("majorDimension", "ROWS")
+            put("values", rows)
+        }.toString()
+
+        val endpoint = "https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId.trim()}/values/A:G:append?valueInputOption=USER_ENTERED"
+        val conn = (URL(endpoint).openConnection() as HttpURLConnection).apply {
+            requestMethod = "POST"
+            setRequestProperty("Authorization", "Bearer $token")
+            setRequestProperty("Content-Type", "application/json; charset=UTF-8")
+            doOutput = true
+        }
+        conn.outputStream.use { it.write(payload.toByteArray(Charsets.UTF_8)) }
+
+        val code = conn.responseCode
+        val body = if (code in 200..299) {
+            conn.inputStream.bufferedReader().use { it.readText() }
+        } else {
+            conn.errorStream?.bufferedReader()?.use { it.readText() } ?: "HTTP $code"
+        }
+        conn.disconnect()
+
+        if (code in 200..299) {
+            Result.success(items.size)
+        } else {
+            Result.failure(RuntimeException("Sheets API lỗi ($code): $body"))
+        }
+    } catch (e: Exception) {
+        Result.failure(e)
+    }
+}
 
 fun toCsv(list: List<TransactionItem>): String {
     val sb = StringBuilder("\uFEFFNgay,Loai,DanhMuc,SoTien,HinhThuc,DienGiai,GhiChu\n")
@@ -116,8 +221,7 @@ fun parseImportedText(raw: String): List<TransactionItem> {
         else JSONObject(trimmed).optJSONArray("transactions") ?: JSONArray()
         return (0 until arr.length()).mapNotNull { i ->
             val obj = arr.optJSONObject(i) ?: return@mapNotNull null
-            val rawAmt = obj.opt("amount")?.toString() ?: "0"
-            val amt = rawAmt.replace(Regex("[^0-9-]"), "").toLongOrNull()?.let { kotlin.math.abs(it) } ?: 0L
+            val amt = parseCleanAmount(obj.opt("amount")?.toString() ?: "0")
             val desc = (obj.optString("desc", "").ifBlank { obj.optString("dienGiai", "") }).trim()
             if (amt <= 0L || desc.isEmpty()) return@mapNotNull null
             val isInc = when {
@@ -128,7 +232,7 @@ fun parseImportedText(raw: String): List<TransactionItem> {
                 id = obj.optLong("id", System.currentTimeMillis() + i),
                 date = obj.optString("date", todayStr()),
                 isIncome = isInc,
-                category = obj.optString("category", "Khác"),
+                category = obj.optString("category", if (isInc) "Lương" else "Ăn uống"),
                 amount = amt,
                 payment = obj.optString("payment", "Chuyển khoản"),
                 desc = desc,
@@ -143,13 +247,14 @@ fun parseImportedText(raw: String): List<TransactionItem> {
         .mapIndexedNotNull { idx, line ->
             val parts = line.split(",")
             if (parts.size < 6) return@mapIndexedNotNull null
-            val amt = parts[3].replace(Regex("[^0-9-]"), "").toLongOrNull()?.let { kotlin.math.abs(it) } ?: 0L
+            val amt = parseCleanAmount(parts[3])
             val desc = parts[5].trim().trim('"')
             if (amt <= 0L || desc.isEmpty()) return@mapIndexedNotNull null
+            val isInc = parts[1].trim() == "income"
             TransactionItem(
                 id = System.currentTimeMillis() + idx,
                 date = parts[0].trim(),
-                isIncome = parts[1].trim() == "income",
+                isIncome = isInc,
                 category = parts[2].trim(),
                 amount = amt,
                 payment = parts[4].trim(),
@@ -162,6 +267,7 @@ fun parseImportedText(raw: String): List<TransactionItem> {
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        MobileAds.initialize(this) {}
         setContent {
             MaterialTheme(
                 colorScheme = lightColorScheme(
@@ -179,15 +285,54 @@ class MainActivity : ComponentActivity() {
 @Composable
 fun FinanceAppScreen() {
     val context = LocalContext.current
-    var transactions by remember { mutableStateOf(loadTransactions(context)) }
-    var statusText by remember { mutableStateOf("Dữ liệu lưu cục bộ trên máy (${STORAGE_FILE})") }
+    val scope = rememberCoroutineScope()
 
-    var isIncome by remember { mutableStateOf(false) }
-    var category by remember { mutableStateOf("Ăn uống") }
-    var amountInput by remember { mutableStateOf("") }
-    var payment by remember { mutableStateOf("Chuyển khoản") }
-    var descInput by remember { mutableStateOf("") }
-    var noteInput by remember { mutableStateOf("") }
+    var transactions by remember { mutableStateOf(loadTransactions(context)) }
+    var selectedTab by remember { mutableIntStateOf(TAB_SUMMARY) }
+    var statusText by remember { mutableStateOf("Dữ liệu lưu trên máy (${STORAGE_FILE})") }
+
+    var googleEmail by remember {
+        mutableStateOf(GoogleSignIn.getLastSignedInAccount(context)?.email ?: "")
+    }
+    var spreadsheetId by remember { mutableStateOf(loadSavedSheetId(context)) }
+    var isSyncing by remember { mutableStateOf(false) }
+
+    val gso = remember {
+        GoogleSignInOptions.Builder(GoogleSignInOptions.DEFAULT_SIGN_IN)
+            .requestEmail()
+            .requestScopes(Scope(SHEETS_SCOPE))
+            .build()
+    }
+    val googleSignInClient = remember { GoogleSignIn.getClient(context, gso) }
+
+    val googleSignInLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.StartActivityForResult()
+    ) { result ->
+        if (result.resultCode == Activity.RESULT_OK) {
+            val task = GoogleSignIn.getSignedInAccountFromIntent(result.data)
+            val account = task.result
+            googleEmail = account?.email ?: ""
+            statusText = if (googleEmail.isNotBlank()) {
+                "Đã đăng nhập Google: $googleEmail"
+            } else {
+                "Đã đăng nhập Google."
+            }
+        } else {
+            statusText = "Đã hủy hoặc chưa hoàn tất đăng nhập Google."
+        }
+    }
+
+    var incCategory by remember { mutableStateOf("Lương") }
+    var incAmount by remember { mutableStateOf("") }
+    var incPayment by remember { mutableStateOf("Chuyển khoản") }
+    var incDesc by remember { mutableStateOf("") }
+    var incNote by remember { mutableStateOf("") }
+
+    var expCategory by remember { mutableStateOf("Ăn uống") }
+    var expAmount by remember { mutableStateOf("") }
+    var expPayment by remember { mutableStateOf("Tiền mặt") }
+    var expDesc by remember { mutableStateOf("") }
+    var expNote by remember { mutableStateOf("") }
 
     var pendingExportText by remember { mutableStateOf("") }
 
@@ -229,188 +374,495 @@ fun FinanceAppScreen() {
         }
     }
 
-    val totalIncome = transactions.filter { it.isIncome }.sumOf { it.amount }
-    val totalExpense = transactions.filter { !it.isIncome }.sumOf { it.amount }
+    val incomeList = remember(transactions) { transactions.filter { it.isIncome } }
+    val expenseList = remember(transactions) { transactions.filter { !it.isIncome } }
+    val totalIncome = remember(incomeList) { incomeList.sumOf { it.amount } }
+    val totalExpense = remember(expenseList) { expenseList.sumOf { it.amount } }
     val balance = totalIncome - totalExpense
-    val savingRate = if (totalIncome > 0L) ((balance.toDouble() / totalIncome.toDouble()) * 100.0).coerceAtLeast(0.0) else 0.0
+    val savingRate = if (totalIncome > 0L) {
+        ((balance.toDouble() / totalIncome.toDouble()) * 100.0).coerceAtLeast(0.0)
+    } else 0.0
 
-    LazyColumn(
-        modifier = Modifier
-            .fillMaxSize()
-            .background(Color(0xFFF4F7F6))
-            .padding(16.dp),
-        verticalArrangement = Arrangement.spacedBy(12.dp)
-    ) {
-        item {
-            Text("Quản Lý Thu Chi Hằng Ngày", fontSize = 20.sp, fontWeight = FontWeight.Bold, color = Color(0xFF0F172A))
-            Text(statusText, fontSize = 12.sp, color = Color(0xFF0D8A53), fontWeight = FontWeight.Medium)
+    val displayedList = when (selectedTab) {
+        TAB_INCOME -> incomeList
+        TAB_EXPENSE -> expenseList
+        else -> transactions
+    }
+
+    Scaffold(
+        containerColor = Color(0xFFF4F7F6),
+        bottomBar = {
+            AdMobBannerView(adUnitId = TEST_BANNER_AD_UNIT_ID)
         }
-
-        item {
-            KpiCard("TỔNG THU NHẬP", formatVnd(totalIncome), Color(0xFF0D8A53), Color.White)
-        }
-        item {
-            KpiCard("TỔNG CHI TIÊU", formatVnd(totalExpense), Color(0xFFE11D48), Color.White)
-        }
-        item {
-            KpiCard("SỐ DƯ HIỆN TẠI", formatVnd(balance), Color.White, Color(0xFF0D8A53))
-        }
-        item {
-            KpiCard("TỶ LỆ TÍCH LŨY", String.format(Locale("vi", "VN"), "%.1f%%", savingRate), Color(0xFF0F172A), Color.White)
-        }
-
-        item {
-            Card(shape = RoundedCornerShape(16.dp), colors = CardDefaults.cardColors(containerColor = Color.White)) {
-                Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                    Text("Thêm Giao Dịch Mới", fontWeight = FontWeight.Bold, fontSize = 16.sp)
-
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        Button(
-                            onClick = { isIncome = false; category = "Ăn uống" },
-                            colors = ButtonDefaults.buttonColors(
-                                containerColor = if (!isIncome) Color(0xFFE11D48) else Color(0xFFF1F5F9),
-                                contentColor = if (!isIncome) Color.White else Color(0xFF475569)
-                            ),
-                            modifier = Modifier.weight(1f)
-                        ) { Text("Chi tiêu (-)") }
-
-                        Button(
-                            onClick = { isIncome = true; category = "Lương" },
-                            colors = ButtonDefaults.buttonColors(
-                                containerColor = if (isIncome) Color(0xFF0D8A53) else Color(0xFFF1F5F9),
-                                contentColor = if (isIncome) Color.White else Color(0xFF475569)
-                            ),
-                            modifier = Modifier.weight(1f)
-                        ) { Text("Thu nhập (+)") }
-                    }
-
-                    OutlinedTextField(
-                        value = category,
-                        onValueChange = { category = it },
-                        label = { Text("Danh mục") },
-                        singleLine = true,
-                        modifier = Modifier.fillMaxWidth()
-                    )
-                    OutlinedTextField(
-                        value = amountInput,
-                        onValueChange = { amountInput = it },
-                        label = { Text("Số tiền (VNĐ)") },
-                        singleLine = true,
-                        modifier = Modifier.fillMaxWidth()
-                    )
-                    OutlinedTextField(
-                        value = payment,
-                        onValueChange = { payment = it },
-                        label = { Text("Hình thức thanh toán") },
-                        singleLine = true,
-                        modifier = Modifier.fillMaxWidth()
-                    )
-                    OutlinedTextField(
-                        value = descInput,
-                        onValueChange = { descInput = it },
-                        label = { Text("Diễn giải chi tiết") },
-                        singleLine = true,
-                        modifier = Modifier.fillMaxWidth()
-                    )
-                    OutlinedTextField(
-                        value = noteInput,
-                        onValueChange = { noteInput = it },
-                        label = { Text("Ghi chú (tùy chọn)") },
-                        singleLine = true,
-                        modifier = Modifier.fillMaxWidth()
-                    )
-
-                    Button(
-                        onClick = {
-                            val amt = amountInput.replace(Regex("[^0-9]"), "").toLongOrNull() ?: 0L
-                            val desc = descInput.trim()
-                            if (amt <= 0L || desc.isEmpty()) {
-                                statusText = "Nhập Số tiền (>0) và Diễn giải trước khi lưu."
-                                return@Button
-                            }
-                            val item = TransactionItem(
-                                id = System.currentTimeMillis(),
-                                date = todayStr(),
-                                isIncome = isIncome,
-                                category = category.trim().ifBlank { "Khác" },
-                                amount = amt,
-                                payment = payment.trim().ifBlank { "Chuyển khoản" },
-                                desc = desc,
-                                note = noteInput.trim()
-                            )
-                            transactions = listOf(item) + transactions
-                            saveTransactions(context, transactions)
-                            amountInput = ""
-                            descInput = ""
-                            noteInput = ""
-                            statusText = "Đã lưu giao dịch vào bộ nhớ máy."
-                        },
-                        modifier = Modifier.fillMaxWidth()
-                    ) { Text("+ Lưu giao dịch") }
-                }
+    ) { innerPadding ->
+        LazyColumn(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(innerPadding)
+                .padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            item {
+                Text(
+                    "Quản Lý Thu Chi Hằng Ngày",
+                    fontSize = 20.sp,
+                    fontWeight = FontWeight.Bold,
+                    color = Color(0xFF0F172A)
+                )
+                Text(
+                    statusText,
+                    fontSize = 12.sp,
+                    color = Color(0xFF0D8A53),
+                    fontWeight = FontWeight.Medium
+                )
             }
-        }
 
-        item {
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
-                OutlinedButton(
-                    onClick = { openFileLauncher.launch(arrayOf("*/*")) },
-                    modifier = Modifier.weight(1f)
-                ) { Text("↑ Nhập file") }
-
-                OutlinedButton(
-                    onClick = {
-                        pendingExportText = toCsv(transactions)
-                        createFileLauncher.launch("thu-chi.csv")
-                    },
-                    modifier = Modifier.weight(1f)
-                ) { Text("↓ Xuất CSV") }
-
-                OutlinedButton(
-                    onClick = {
-                        val arr = JSONArray()
-                        transactions.forEach { t ->
-                            arr.put(JSONObject().apply {
-                                put("id", t.id)
-                                put("date", t.date)
-                                put("type", if (t.isIncome) "income" else "expense")
-                                put("category", t.category)
-                                put("amount", t.amount)
-                                put("payment", t.payment)
-                                put("desc", t.desc)
-                                put("note", t.note)
-                            })
-                        }
-                        pendingExportText = arr.toString(2)
-                        createFileLauncher.launch("thu-chi.json")
-                    },
-                    modifier = Modifier.weight(1f)
-                ) { Text("JSON") }
-            }
-        }
-
-        items(transactions, key = { it.id }) { item ->
-            Card(shape = RoundedCornerShape(14.dp), colors = CardDefaults.cardColors(containerColor = Color.White)) {
+            item {
                 Row(
-                    modifier = Modifier.fillMaxWidth().padding(14.dp),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    modifier = Modifier.fillMaxWidth()
                 ) {
-                    Column(modifier = Modifier.weight(1f)) {
-                        Text(item.desc, fontWeight = FontWeight.Bold, fontSize = 14.sp)
-                        Text("${item.date} • ${item.category} • ${item.payment}", fontSize = 11.sp, color = Color(0xFF64748B))
-                    }
-                    Text(
-                        text = "${if (item.isIncome) "+" else "-"}${formatVnd(item.amount)}",
-                        fontWeight = FontWeight.Bold,
-                        color = if (item.isIncome) Color(0xFF0D8A53) else Color(0xFFE11D48)
+                    TabButton(
+                        text = "Tổng hợp",
+                        selected = selectedTab == TAB_SUMMARY,
+                        activeColor = Color(0xFF0F172A),
+                        onClick = { selectedTab = TAB_SUMMARY },
+                        modifier = Modifier.weight(1f)
                     )
-                    TextButton(onClick = {
-                        transactions = transactions.filterNot { it.id == item.id }
-                        saveTransactions(context, transactions)
-                        statusText = "Đã xóa 1 giao dịch."
-                    }) { Text("✕", color = Color(0xFF94A3B8)) }
+                    TabButton(
+                        text = "Thu (${incomeList.size})",
+                        selected = selectedTab == TAB_INCOME,
+                        activeColor = Color(0xFF0D8A53),
+                        onClick = { selectedTab = TAB_INCOME },
+                        modifier = Modifier.weight(1f)
+                    )
+                    TabButton(
+                        text = "Chi (${expenseList.size})",
+                        selected = selectedTab == TAB_EXPENSE,
+                        activeColor = Color(0xFFE11D48),
+                        onClick = { selectedTab = TAB_EXPENSE },
+                        modifier = Modifier.weight(1f)
+                    )
+                    TabButton(
+                        text = "Sheet",
+                        selected = selectedTab == TAB_SHEET,
+                        activeColor = Color(0xFF1D4ED8),
+                        onClick = { selectedTab = TAB_SHEET },
+                        modifier = Modifier.weight(1f)
+                    )
                 }
+            }
+
+            when (selectedTab) {
+                TAB_SUMMARY -> {
+                    item {
+                        KpiCard("TỔNG THU NHẬP", formatVnd(totalIncome), Color(0xFF0D8A53), Color.White)
+                    }
+                    item {
+                        KpiCard("TỔNG CHI TIÊU", formatVnd(totalExpense), Color(0xFFE11D48), Color.White)
+                    }
+                    item {
+                        KpiCard("SỐ DƯ HIỆN TẠI", formatVnd(balance), Color.White, Color(0xFF0D8A53))
+                    }
+                    item {
+                        KpiCard(
+                            "TỶ LỆ TÍCH LŨY",
+                            String.format(Locale("vi", "VN"), "%.1f%%", savingRate),
+                            Color(0xFF0F172A),
+                            Color.White
+                        )
+                    }
+                    item {
+                        Row(
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            OutlinedButton(
+                                onClick = { openFileLauncher.launch(arrayOf("*/*")) },
+                                modifier = Modifier.weight(1f)
+                            ) { Text("↑ Nhập file") }
+
+                            OutlinedButton(
+                                onClick = {
+                                    pendingExportText = toCsv(transactions)
+                                    createFileLauncher.launch("thu-chi-tong-hop.csv")
+                                },
+                                modifier = Modifier.weight(1f)
+                            ) { Text("↓ Xuất CSV") }
+
+                            OutlinedButton(
+                                onClick = {
+                                    val arr = JSONArray()
+                                    transactions.forEach { t ->
+                                        arr.put(JSONObject().apply {
+                                            put("id", t.id)
+                                            put("date", t.date)
+                                            put("type", if (t.isIncome) "income" else "expense")
+                                            put("category", t.category)
+                                            put("amount", t.amount)
+                                            put("payment", t.payment)
+                                            put("desc", t.desc)
+                                            put("note", t.note)
+                                        })
+                                    }
+                                    pendingExportText = arr.toString(2)
+                                    createFileLauncher.launch("thu-chi-tong-hop.json")
+                                },
+                                modifier = Modifier.weight(1f)
+                            ) { Text("JSON") }
+                        }
+                    }
+                }
+
+                TAB_INCOME -> {
+                    item {
+                        KpiCard("TỔNG THU RIÊNG", formatVnd(totalIncome), Color.White, Color(0xFF0D8A53))
+                    }
+                    item {
+                        EntryCard(
+                            title = "Thêm Khoản Thu Mới (+)",
+                            accentColor = Color(0xFF0D8A53),
+                            category = incCategory,
+                            onCategoryChange = { incCategory = it },
+                            amount = incAmount,
+                            onAmountChange = { incAmount = it },
+                            payment = incPayment,
+                            onPaymentChange = { incPayment = it },
+                            desc = incDesc,
+                            onDescChange = { incDesc = it },
+                            note = incNote,
+                            onNoteChange = { incNote = it },
+                            buttonText = "+ Lưu khoản thu",
+                            onSave = {
+                                val amt = parseCleanAmount(incAmount)
+                                val desc = incDesc.trim()
+                                if (amt <= 0L || desc.isEmpty()) {
+                                    statusText = "Nhập Số tiền thu (>0) và Diễn giải trước khi lưu."
+                                    return@EntryCard
+                                }
+                                val newItem = TransactionItem(
+                                    id = System.currentTimeMillis(),
+                                    date = todayStr(),
+                                    isIncome = true,
+                                    category = incCategory.trim().ifBlank { "Lương" },
+                                    amount = amt,
+                                    payment = incPayment.trim().ifBlank { "Chuyển khoản" },
+                                    desc = desc,
+                                    note = incNote.trim()
+                                )
+                                transactions = listOf(newItem) + transactions
+                                saveTransactions(context, transactions)
+                                incAmount = ""
+                                incDesc = ""
+                                incNote = ""
+                                statusText = "Đã lưu khoản thu vào bộ nhớ máy."
+                            }
+                        )
+                    }
+                }
+
+                TAB_EXPENSE -> {
+                    item {
+                        KpiCard("TỔNG CHI RIÊNG", formatVnd(totalExpense), Color.White, Color(0xFFE11D48))
+                    }
+                    item {
+                        EntryCard(
+                            title = "Thêm Khoản Chi Mới (-)",
+                            accentColor = Color(0xFFE11D48),
+                            category = expCategory,
+                            onCategoryChange = { expCategory = it },
+                            amount = expAmount,
+                            onAmountChange = { expAmount = it },
+                            payment = expPayment,
+                            onPaymentChange = { expPayment = it },
+                            desc = expDesc,
+                            onDescChange = { expDesc = it },
+                            note = expNote,
+                            onNoteChange = { expNote = it },
+                            buttonText = "- Lưu khoản chi",
+                            onSave = {
+                                val amt = parseCleanAmount(expAmount)
+                                val desc = expDesc.trim()
+                                if (amt <= 0L || desc.isEmpty()) {
+                                    statusText = "Nhập Số tiền chi (>0) và Diễn giải trước khi lưu."
+                                    return@EntryCard
+                                }
+                                val newItem = TransactionItem(
+                                    id = System.currentTimeMillis(),
+                                    date = todayStr(),
+                                    isIncome = false,
+                                    category = expCategory.trim().ifBlank { "Ăn uống" },
+                                    amount = amt,
+                                    payment = expPayment.trim().ifBlank { "Tiền mặt" },
+                                    desc = desc,
+                                    note = expNote.trim()
+                                )
+                                transactions = listOf(newItem) + transactions
+                                saveTransactions(context, transactions)
+                                expAmount = ""
+                                expDesc = ""
+                                expNote = ""
+                                statusText = "Đã lưu khoản chi vào bộ nhớ máy."
+                            }
+                        )
+                    }
+                }
+
+                TAB_SHEET -> {
+                    item {
+                        Card(shape = RoundedCornerShape(16.dp), colors = CardDefaults.cardColors(containerColor = Color.White)) {
+                            Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                                Text("Liên Kết Google Tài Khoản & Google Sheet", fontWeight = FontWeight.Bold, fontSize = 16.sp)
+                                Text(
+                                    if (googleEmail.isNotBlank()) "Tài khoản: $googleEmail" else "Chưa đăng nhập tài khoản Google",
+                                    fontSize = 12.sp,
+                                    color = if (googleEmail.isNotBlank()) Color(0xFF0D8A53) else Color(0xFF64748B)
+                                )
+
+                                Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                                    Button(
+                                        onClick = { googleSignInLauncher.launch(googleSignInClient.signInIntent) },
+                                        modifier = Modifier.weight(1f)
+                                    ) {
+                                        Text(if (googleEmail.isNotBlank()) "Đổi tài khoản" else "Đăng nhập Google")
+                                    }
+                                    if (googleEmail.isNotBlank()) {
+                                        OutlinedButton(
+                                            onClick = {
+                                                googleSignInClient.signOut().addOnCompleteListener {
+                                                    googleEmail = ""
+                                                    statusText = "Đã đăng xuất tài khoản Google."
+                                                }
+                                            }
+                                        ) {
+                                            Text("Đăng xuất")
+                                        }
+                                    }
+                                }
+
+                                OutlinedTextField(
+                                    value = spreadsheetId,
+                                    onValueChange = { spreadsheetId = it },
+                                    label = { Text("Google Spreadsheet ID") },
+                                    placeholder = { Text("Dán ID từ URL Google Sheet") },
+                                    singleLine = true,
+                                    modifier = Modifier.fillMaxWidth()
+                                )
+
+                                Button(
+                                    onClick = {
+                                        saveSheetId(context, spreadsheetId)
+                                        statusText = "Đã lưu Spreadsheet ID."
+                                    },
+                                    modifier = Modifier.fillMaxWidth()
+                                ) {
+                                    Text("Lưu liên kết Google Sheet")
+                                }
+
+                                Button(
+                                    enabled = !isSyncing,
+                                    onClick = {
+                                        if (googleEmail.isBlank()) {
+                                            statusText = "Vui lòng đăng nhập tài khoản Google trước."
+                                            return@Button
+                                        }
+                                        saveSheetId(context, spreadsheetId)
+                                        isSyncing = true
+                                        scope.launch {
+                                            val res = appendTransactionsToGoogleSheet(
+                                                context = context,
+                                                email = googleEmail,
+                                                spreadsheetId = spreadsheetId,
+                                                items = transactions
+                                            )
+                                            isSyncing = false
+                                            statusText = res.fold(
+                                                onSuccess = { count -> "Đã lưu/đồng bộ $count giao dịch lên Google Sheet." },
+                                                onFailure = { err -> err.message ?: "Đồng bộ Google Sheet thất bại." }
+                                            )
+                                        }
+                                    },
+                                    colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF1D4ED8), contentColor = Color.White),
+                                    modifier = Modifier.fillMaxWidth()
+                                ) {
+                                    Text(if (isSyncing) "Đang đồng bộ..." else "Đồng bộ dữ liệu lên Google Sheet")
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            if (selectedTab != TAB_SHEET) {
+                item {
+                    val sectionTitle = when (selectedTab) {
+                        TAB_INCOME -> "Danh Sách Thu Riêng"
+                        TAB_EXPENSE -> "Danh Sách Chi Riêng"
+                        else -> "Danh Sách Giao Dịch Tổng Hợp"
+                    }
+                    Text(sectionTitle, fontWeight = FontWeight.Bold, fontSize = 15.sp, color = Color(0xFF0F172A))
+                }
+
+                if (displayedList.isEmpty()) {
+                    item {
+                        Card(shape = RoundedCornerShape(14.dp), colors = CardDefaults.cardColors(containerColor = Color.White)) {
+                            Text(
+                                "Chưa có giao dịch nào trong mục này.",
+                                modifier = Modifier.padding(16.dp),
+                                fontSize = 13.sp,
+                                color = Color(0xFF64748B)
+                            )
+                        }
+                    }
+                } else {
+                    items(displayedList, key = { it.id }) { item ->
+                        Card(shape = RoundedCornerShape(14.dp), colors = CardDefaults.cardColors(containerColor = Color.White)) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth().padding(14.dp),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(item.desc, fontWeight = FontWeight.Bold, fontSize = 14.sp)
+                                    Text(
+                                        "${item.date} • ${item.category} • ${item.payment}",
+                                        fontSize = 11.sp,
+                                        color = Color(0xFF64748B)
+                                    )
+                                    if (item.note.isNotBlank()) {
+                                        Text(item.note, fontSize = 11.sp, color = Color(0xFF94A3B8))
+                                    }
+                                }
+                                Text(
+                                    text = "${if (item.isIncome) "+" else "-"}${formatVnd(item.amount)}",
+                                    fontWeight = FontWeight.Bold,
+                                    color = if (item.isIncome) Color(0xFF0D8A53) else Color(0xFFE11D48)
+                                )
+                                TextButton(onClick = {
+                                    transactions = transactions.filterNot { it.id == item.id }
+                                    saveTransactions(context, transactions)
+                                    statusText = "Đã xóa 1 giao dịch."
+                                }) { Text("✕", color = Color(0xFF94A3B8)) }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+fun AdMobBannerView(adUnitId: String) {
+    val context = LocalContext.current
+    val adView = remember {
+        AdView(context).apply {
+            setAdSize(AdSize.BANNER)
+            this.adUnitId = adUnitId
+            loadAd(AdRequest.Builder().build())
+        }
+    }
+
+    DisposableEffect(adView) {
+        onDispose {
+            adView.destroy()
+        }
+    }
+
+    Box(
+        modifier = Modifier
+            .fillMaxWidth()
+            .background(Color.White)
+            .padding(vertical = 4.dp),
+        contentAlignment = Alignment.Center
+    ) {
+        AndroidView(factory = { adView })
+    }
+}
+
+@Composable
+fun TabButton(
+    text: String,
+    selected: Boolean,
+    activeColor: Color,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    Button(
+        onClick = onClick,
+        shape = RoundedCornerShape(12.dp),
+        colors = ButtonDefaults.buttonColors(
+            containerColor = if (selected) activeColor else Color.White,
+            contentColor = if (selected) Color.White else Color(0xFF334155)
+        ),
+        contentPadding = PaddingValues(horizontal = 4.dp, vertical = 10.dp),
+        modifier = modifier
+    ) {
+        Text(text, fontSize = 11.sp, fontWeight = FontWeight.Bold, maxLines = 1)
+    }
+}
+
+@Composable
+fun EntryCard(
+    title: String,
+    accentColor: Color,
+    category: String,
+    onCategoryChange: (String) -> Unit,
+    amount: String,
+    onAmountChange: (String) -> Unit,
+    payment: String,
+    onPaymentChange: (String) -> Unit,
+    desc: String,
+    onDescChange: (String) -> Unit,
+    note: String,
+    onNoteChange: (String) -> Unit,
+    buttonText: String,
+    onSave: () -> Unit
+) {
+    Card(shape = RoundedCornerShape(16.dp), colors = CardDefaults.cardColors(containerColor = Color.White)) {
+        Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            Text(title, fontWeight = FontWeight.Bold, fontSize = 16.sp, color = accentColor)
+            OutlinedTextField(
+                value = category,
+                onValueChange = onCategoryChange,
+                label = { Text("Danh mục") },
+                singleLine = true,
+                modifier = Modifier.fillMaxWidth()
+            )
+            OutlinedTextField(
+                value = amount,
+                onValueChange = onAmountChange,
+                label = { Text("Số tiền (VNĐ)") },
+                singleLine = true,
+                modifier = Modifier.fillMaxWidth()
+            )
+            OutlinedTextField(
+                value = payment,
+                onValueChange = onPaymentChange,
+                label = { Text("Hình thức thanh toán") },
+                singleLine = true,
+                modifier = Modifier.fillMaxWidth()
+            )
+            OutlinedTextField(
+                value = desc,
+                onValueChange = onDescChange,
+                label = { Text("Diễn giải chi tiết") },
+                singleLine = true,
+                modifier = Modifier.fillMaxWidth()
+            )
+            OutlinedTextField(
+                value = note,
+                onValueChange = onNoteChange,
+                label = { Text("Ghi chú (tùy chọn)") },
+                singleLine = true,
+                modifier = Modifier.fillMaxWidth()
+            )
+            Button(
+                onClick = onSave,
+                colors = ButtonDefaults.buttonColors(containerColor = accentColor, contentColor = Color.White),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Text(buttonText)
             }
         }
     }
@@ -424,8 +876,19 @@ fun KpiCard(title: String, value: String, valueColor: Color, bgColor: Color) {
         modifier = Modifier.fillMaxWidth()
     ) {
         Column(modifier = Modifier.padding(16.dp)) {
-            Text(title, fontSize = 11.sp, fontWeight = FontWeight.SemiBold, color = if (bgColor == Color.White) Color(0xFF64748B) else Color.White.copy(alpha = 0.85f))
-            Text(value, fontSize = 22.sp, fontWeight = FontWeight.Bold, color = valueColor, modifier = Modifier.padding(top = 4.dp))
+            Text(
+                title,
+                fontSize = 11.sp,
+                fontWeight = FontWeight.SemiBold,
+                color = if (bgColor == Color.White) Color(0xFF64748B) else Color.White.copy(alpha = 0.85f)
+            )
+            Text(
+                value,
+                fontSize = 22.sp,
+                fontWeight = FontWeight.Bold,
+                color = valueColor,
+                modifier = Modifier.padding(top = 4.dp)
+            )
         }
     }
 }
