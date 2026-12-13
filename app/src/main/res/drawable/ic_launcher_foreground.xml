@@ -1,0 +1,27 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+
+    <!-- Thân ví màu trắng -->
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M32,38c-2.2,0 -4,1.8 -4,4v24c0,2.2 1.8,4 4,4h42c2.2,0 4,-1.8 4,-4V42c0,-2.2 -1.8,-4 -4,-4H32z" />
+
+    <!-- Nắp khóa ví bên phải -->
+    <path
+        android:fillColor="#E2E8F0"
+        android:pathData="M62,48h16v12H62c-3.3,0 -6,-2.7 -6,-6s2.7,-6 6,-6z" />
+
+    <!-- Nút khóa ví màu xanh đậm -->
+    <path
+        android:fillColor="#06683D"
+        android:pathData="M63,54m-2.5,0a2.5,2.5 0,1 1,5 0a2.5,2.5 0,1 1,-5 0" />
+
+    <!-- Đồng xu vàng phía trên ví -->
+    <path
+        android:fillColor="#FBBF24"
+        android:pathData="M54,34m-7,0a7,7 0,1 1,14 0a7,7 0,1 1,-14 0" />
+</vector>
