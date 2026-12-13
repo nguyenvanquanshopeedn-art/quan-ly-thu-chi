@@ -9,9 +9,11 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
@@ -59,6 +61,21 @@ data class TransactionItem(
     val note: String
 )
 
+enum class NeedGroup(val label: String) {
+    ESSENTIAL("Thiết yếu"),
+    FLEXIBLE("Linh hoạt")
+}
+
+data class MonthlySummary(
+    val monthKey: String, // dạng YYYY-MM
+    val totalIncome: Long,
+    val essentialExpense: Long,
+    val flexibleExpense: Long
+) {
+    val totalExpense: Long get() = essentialExpense + flexibleExpense
+    val balance: Long get() = totalIncome - totalExpense
+}
+
 private const val STORAGE_FILE = "transactions_data.json"
 private const val PREFS_NAME = "ql_thuchi_prefs"
 private const val KEY_SHEET_ID = "google_sheet_id"
@@ -86,6 +103,55 @@ fun formatVnd(amount: Long): String {
 }
 
 fun todayStr(): String = SimpleDateFormat("yyyy-MM-dd", Locale.getDefault()).format(Date())
+
+fun extractMonthKey(dateStr: String): String {
+    val trimmed = dateStr.trim()
+    return if (trimmed.length >= 7 && trimmed[4] == '-') {
+        trimmed.substring(0, 7)
+    } else {
+        todayStr().substring(0, 7)
+    }
+}
+
+fun formatMonthLabel(monthKey: String): String {
+    val parts = monthKey.split("-")
+    return if (parts.size == 2) "Tháng ${parts[1]}/${parts[0]}" else monthKey
+}
+
+fun classifyExpenseNeed(category: String): NeedGroup {
+    val normalized = category.trim().lowercase(Locale("vi", "VN"))
+    val essentialKeywords = listOf(
+        "nhà", "điện", "nước", "ăn", "di chuyển", "xăng", "xe",
+        "sức khỏe", "y tế", "thuốc", "giáo dục", "học", "thiết yếu"
+    )
+    return if (essentialKeywords.any { normalized.contains(it) }) {
+        NeedGroup.ESSENTIAL
+    } else {
+        NeedGroup.FLEXIBLE
+    }
+}
+
+fun buildMonthlySummaries(items: List<TransactionItem>): List<MonthlySummary> {
+    return items
+        .groupBy { extractMonthKey(it.date) }
+        .map { (month, list) ->
+            val inc = list.filter { it.isIncome }.sumOf { it.amount }
+            val expItems = list.filter { !it.isIncome }
+            val essential = expItems
+                .filter { classifyExpenseNeed(it.category) == NeedGroup.ESSENTIAL }
+                .sumOf { it.amount }
+            val flexible = expItems
+                .filter { classifyExpenseNeed(it.category) == NeedGroup.FLEXIBLE }
+                .sumOf { it.amount }
+            MonthlySummary(
+                monthKey = month,
+                totalIncome = inc,
+                essentialExpense = essential,
+                flexibleExpense = flexible
+            )
+        }
+        .sortedByDescending { it.monthKey }
+}
 
 fun parseCleanAmount(raw: String): Long {
     val digitsOnly = raw.replace(Regex("[^0-9-]"), "")
@@ -121,6 +187,7 @@ fun loadTransactions(context: Context): List<TransactionItem> {
         emptyList()
     }
 }
+
 fun saveTransactions(context: Context, list: List<TransactionItem>) {
     try {
         val arr = JSONArray()
@@ -130,6 +197,7 @@ fun saveTransactions(context: Context, list: List<TransactionItem>) {
                 put("date", item.date)
                 put("isIncome", item.isIncome)
                 put("type", if (item.isIncome) "income" else "expense")
+                put("needGroup", if (!item.isIncome) classifyExpenseNeed(item.category).label else "")
                 put("category", item.category)
                 put("amount", item.amount)
                 put("payment", item.payment)
@@ -170,9 +238,12 @@ suspend fun appendTransactionsToGoogleSheet(
         val token = GoogleAuthUtil.getToken(context, email, "oauth2:$SHEETS_SCOPE")
         val rows = JSONArray().apply {
             items.forEach { t ->
+                val needLabel = if (t.isIncome) "Thu nhập" else classifyExpenseNeed(t.category).label
                 put(JSONArray().apply {
                     put(t.date)
+                    put(extractMonthKey(t.date))
                     put(if (t.isIncome) "Thu nhập" else "Chi tiêu")
+                    put(needLabel)
                     put(t.category)
                     put(t.amount)
                     put(t.payment)
@@ -186,7 +257,7 @@ suspend fun appendTransactionsToGoogleSheet(
             put("values", rows)
         }.toString()
 
-        val endpoint = "https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId.trim()}/values/A:G:append?valueInputOption=USER_ENTERED"
+        val endpoint = "https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId.trim()}/values/A:I:append?valueInputOption=USER_ENTERED"
         val conn = (URL(endpoint).openConnection() as HttpURLConnection).apply {
             requestMethod = "POST"
             setRequestProperty("Authorization", "Bearer $token")
@@ -214,12 +285,13 @@ suspend fun appendTransactionsToGoogleSheet(
 }
 
 fun toCsv(list: List<TransactionItem>): String {
-    val sb = StringBuilder("\uFEFFNgay,Loai,DanhMuc,SoTien,HinhThuc,DienGiai,GhiChu\n")
+    val sb = StringBuilder("\uFEFFNgay,Thang,Loai,NhuCau,DanhMuc,SoTien,HinhThuc,DienGiai,GhiChu\n")
     list.forEach { t ->
         val typeStr = if (t.isIncome) "income" else "expense"
+        val needStr = if (t.isIncome) "Thu nhập" else classifyExpenseNeed(t.category).label
         val safeDesc = t.desc.replace("\"", "\"\"")
         val safeNote = t.note.replace("\"", "\"\"")
-        sb.append("${t.date},$typeStr,${t.category},${t.amount},${t.payment},\"$safeDesc\",\"$safeNote\"\n")
+        sb.append("${t.date},${extractMonthKey(t.date)},$typeStr,$needStr,${t.category},${t.amount},${t.payment},\"$safeDesc\",\"$safeNote\"\n")
     }
     return sb.toString()
 }
@@ -252,25 +324,35 @@ fun parseImportedText(raw: String): List<TransactionItem> {
             )
         }
     }
+
     return trimmed.lines()
         .filter { it.isNotBlank() }
         .dropWhile { it.lowercase(Locale.getDefault()).startsWith("ngay,") }
         .mapIndexedNotNull { idx, line ->
             val parts = line.split(",")
             if (parts.size < 6) return@mapIndexedNotNull null
-            val amt = parseCleanAmount(parts[3])
-            val desc = parts[5].trim().trim('"')
+            val hasMonthCol = parts.size >= 8 && parts[1].trim().matches(Regex("\\d{4}-\\d{2}"))
+            val dateVal = parts[0].trim()
+            val typeIdx = if (hasMonthCol) 2 else 1
+            val catIdx = if (hasMonthCol) 4 else 2
+            val amtIdx = if (hasMonthCol) 5 else 3
+            val payIdx = if (hasMonthCol) 6 else 4
+            val descIdx = if (hasMonthCol) 7 else 5
+            val noteIdx = if (hasMonthCol) 8 else 6
+
+            val amt = parseCleanAmount(parts.getOrElse(amtIdx) { "0" })
+            val desc = parts.getOrElse(descIdx) { "" }.trim().trim('"')
             if (amt <= 0L || desc.isEmpty()) return@mapIndexedNotNull null
-            val isInc = parts[1].trim() == "income"
+            val isInc = parts.getOrElse(typeIdx) { "expense" }.trim() == "income"
             TransactionItem(
                 id = System.currentTimeMillis() + idx,
-                date = parts[0].trim(),
+                date = dateVal,
                 isIncome = isInc,
-                category = parts[2].trim(),
+                category = parts.getOrElse(catIdx) { if (isInc) "Lương" else "Ăn uống" }.trim(),
                 amount = amt,
-                payment = parts[4].trim(),
+                payment = parts.getOrElse(payIdx) { "Chuyển khoản" }.trim(),
                 desc = desc,
-                note = parts.getOrElse(6) { "" }.trim().trim('"')
+                note = parts.getOrElse(noteIdx) { "" }.trim().trim('"')
             )
         }
 }
@@ -279,7 +361,6 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
-        // Khởi tạo AdMob và tự động chạy App Open Ad ngay khi mở ứng dụng
         MobileAds.initialize(this) {
             loadAndShowAppOpenAd()
         }
@@ -310,7 +391,7 @@ class MainActivity : ComponentActivity() {
                 }
 
                 override fun onAdFailedToLoad(error: LoadAdError) {
-                    // Bỏ qua nếu chưa tải được quảng cáo để người dùng vào app bình thường
+                    // Bỏ qua nếu chưa tải được quảng cáo
                 }
             }
         )
@@ -324,6 +405,7 @@ fun FinanceAppScreen() {
 
     var transactions by remember { mutableStateOf(loadTransactions(context)) }
     var selectedTab by remember { mutableIntStateOf(TAB_SUMMARY) }
+    var selectedMonthFilter by remember { mutableStateOf<String?>(null) } // null = Tất cả tháng
     var statusText by remember { mutableStateOf("Dữ liệu lưu trên máy (${STORAGE_FILE})") }
 
     var googleEmail by remember {
@@ -357,14 +439,12 @@ fun FinanceAppScreen() {
         }
     }
 
-    // Form Thu (+)
     var incCategory by remember { mutableStateOf("Lương") }
     var incAmount by remember { mutableStateOf("") }
     var incPayment by remember { mutableStateOf("Chuyển khoản") }
     var incDesc by remember { mutableStateOf("") }
     var incNote by remember { mutableStateOf("") }
 
-    // Form Chi (-)
     var expCategory by remember { mutableStateOf("Ăn uống") }
     var expAmount by remember { mutableStateOf("") }
     var expPayment by remember { mutableStateOf("Tiền mặt") }
@@ -393,6 +473,7 @@ fun FinanceAppScreen() {
             }
         }
     }
+
     val createFileLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.CreateDocument("*/*")
     ) { uri: Uri? ->
@@ -410,10 +491,22 @@ fun FinanceAppScreen() {
         }
     }
 
-    val incomeList = remember(transactions) { transactions.filter { it.isIncome } }
-    val expenseList = remember(transactions) { transactions.filter { !it.isIncome } }
+    val monthlySummaries = remember(transactions) { buildMonthlySummaries(transactions) }
+    val filteredTransactions = remember(transactions, selectedMonthFilter) {
+        if (selectedMonthFilter == null) transactions
+        else transactions.filter { extractMonthKey(it.date) == selectedMonthFilter }
+    }
+
+    val incomeList = remember(filteredTransactions) { filteredTransactions.filter { it.isIncome } }
+    val expenseList = remember(filteredTransactions) { filteredTransactions.filter { !it.isIncome } }
     val totalIncome = remember(incomeList) { incomeList.sumOf { it.amount } }
     val totalExpense = remember(expenseList) { expenseList.sumOf { it.amount } }
+    val essentialExpense = remember(expenseList) {
+        expenseList.filter { classifyExpenseNeed(it.category) == NeedGroup.ESSENTIAL }.sumOf { it.amount }
+    }
+    val flexibleExpense = remember(expenseList) {
+        expenseList.filter { classifyExpenseNeed(it.category) == NeedGroup.FLEXIBLE }.sumOf { it.amount }
+    }
     val balance = totalIncome - totalExpense
     val savingRate = if (totalIncome > 0L) {
         ((balance.toDouble() / totalIncome.toDouble()) * 100.0).coerceAtLeast(0.0)
@@ -422,7 +515,7 @@ fun FinanceAppScreen() {
     val displayedList = when (selectedTab) {
         TAB_INCOME -> incomeList
         TAB_EXPENSE -> expenseList
-        else -> transactions
+        else -> filteredTransactions
     }
 
     Scaffold(
@@ -453,7 +546,6 @@ fun FinanceAppScreen() {
                 )
             }
 
-            // Thanh 4 tab chức năng: Tổng hợp | Thu (+) | Chi (-) | Sheet
             item {
                 Row(
                     horizontalArrangement = Arrangement.spacedBy(6.dp),
@@ -492,9 +584,39 @@ fun FinanceAppScreen() {
 
             when (selectedTab) {
                 TAB_SUMMARY -> {
-                    item {
-                        KpiCard("SỐ DƯ HIỆN TẠI", formatVnd(balance), Color.White, EmeraldPrimary)
+                    if (monthlySummaries.isNotEmpty()) {
+                        item {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .horizontalScroll(rememberScrollState()),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                FilterChip(
+                                    selected = selectedMonthFilter == null,
+                                    onClick = { selectedMonthFilter = null },
+                                    label = { Text("Tất cả tháng") }
+                                )
+                                monthlySummaries.forEach { m ->
+                                    FilterChip(
+                                        selected = selectedMonthFilter == m.monthKey,
+                                        onClick = { selectedMonthFilter = m.monthKey },
+                                        label = { Text(formatMonthLabel(m.monthKey)) }
+                                    )
+                                }
+                            }
+                        }
                     }
+
+                    item {
+                        KpiCard(
+                            title = if (selectedMonthFilter == null) "SỐ DƯ HIỆN TẠI" else "SỐ DƯ ${formatMonthLabel(selectedMonthFilter!!).uppercase()}",
+                            value = formatVnd(balance),
+                            valueColor = Color.White,
+                            bgColor = EmeraldPrimary
+                        )
+                    }
+
                     item {
                         Row(
                             horizontalArrangement = Arrangement.spacedBy(10.dp),
@@ -508,14 +630,133 @@ fun FinanceAppScreen() {
                             }
                         }
                     }
+
+                    // Phân bổ chi tiêu theo nhu cầu
                     item {
-                        KpiCard(
-                            "TỶ LỆ TÍCH LŨY",
-                            String.format(Locale("vi", "VN"), "%.1f%%", savingRate),
-                            SlateDark,
-                            Color.White
+                        Card(
+                            shape = RoundedCornerShape(16.dp),
+                            colors = CardDefaults.cardColors(containerColor = Color.White),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Column(
+                                modifier = Modifier.padding(16.dp),
+                                verticalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                Text(
+                                    "Phân Bổ Chi Tiêu Theo Nhu Cầu",
+                                    fontWeight = FontWeight.Bold,
+                                    fontSize = 15.sp,
+                                    color = SlateDark
+                                )
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween
+                                ) {
+                                    Text("• Nhu cầu thiết yếu:", fontSize = 13.sp, color = Color(0xFF334155))
+                                    Text(
+                                        formatVnd(essentialExpense),
+                                        fontSize = 13.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        color = EmeraldDark
+                                    )
+                                }
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween
+                                ) {
+                                    Text("• Chi tiêu linh hoạt:", fontSize = 13.sp, color = Color(0xFF334155))
+                                    Text(
+                                        formatVnd(flexibleExpense),
+                                        fontSize = 13.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        color = ExpenseRed
+                                    )
+                                }
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween
+                                ) {
+                                    Text("• Tỷ lệ tích lũy:", fontSize = 13.sp, color = Color(0xFF334155))
+                                    Text(
+                                        String.format(Locale("vi", "VN"), "%.1f%%", savingRate),
+                                        fontSize = 13.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        color = SlateDark
+                                    )
+                                }
+                            }
+                        }
+                    }
+
+                    // Tổng hợp từng tháng
+                    item {
+                        Text(
+                            "Tổng Hợp Theo Tháng",
+                            fontWeight = FontWeight.Bold,
+                            fontSize = 15.sp,
+                            color = SlateDark
                         )
                     }
+
+                    if (monthlySummaries.isEmpty()) {
+                        item {
+                            Card(
+                                shape = RoundedCornerShape(14.dp),
+                                colors = CardDefaults.cardColors(containerColor = Color.White),
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Text(
+                                    "Chưa có dữ liệu tổng hợp theo tháng.",
+                                    modifier = Modifier.padding(16.dp),
+                                    fontSize = 13.sp,
+                                    color = Color(0xFF64748B)
+                                )
+                            }
+                        }
+                    } else {
+                        items(monthlySummaries, key = { it.monthKey }) { m ->
+                            Card(
+                                shape = RoundedCornerShape(14.dp),
+                                colors = CardDefaults.cardColors(containerColor = Color.White),
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Column(
+                                    modifier = Modifier.padding(14.dp),
+                                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                                ) {
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.SpaceBetween,
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        Text(
+                                            formatMonthLabel(m.monthKey),
+                                            fontWeight = FontWeight.Bold,
+                                            fontSize = 15.sp,
+                                            color = SlateDark
+                                        )
+                                        Text(
+                                            "Dư: ${formatVnd(m.balance)}",
+                                            fontWeight = FontWeight.Bold,
+                                            fontSize = 13.sp,
+                                            color = if (m.balance >= 0L) EmeraldPrimary else ExpenseRed
+                                        )
+                                    }
+                                    Text(
+                                        "Thu: +${formatVnd(m.totalIncome)}  •  Tổng chi: -${formatVnd(m.totalExpense)}",
+                                        fontSize = 12.sp,
+                                        color = Color(0xFF334155)
+                                    )
+                                    Text(
+                                        "Thiết yếu: ${formatVnd(m.essentialExpense)}  •  Linh hoạt: ${formatVnd(m.flexibleExpense)}",
+                                        fontSize = 12.sp,
+                                        color = Color(0xFF64748B)
+                                    )
+                                }
+                            }
+                        }
+                    }
+
                     item {
                         Row(
                             horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -528,7 +769,7 @@ fun FinanceAppScreen() {
 
                             OutlinedButton(
                                 onClick = {
-                                    pendingExportText = toCsv(transactions)
+                                    pendingExportText = toCsv(filteredTransactions)
                                     createFileLauncher.launch("thu-chi-tong-hop.csv")
                                 },
                                 modifier = Modifier.weight(1f)
@@ -537,11 +778,13 @@ fun FinanceAppScreen() {
                             OutlinedButton(
                                 onClick = {
                                     val arr = JSONArray()
-                                    transactions.forEach { t ->
+                                    filteredTransactions.forEach { t ->
                                         arr.put(JSONObject().apply {
                                             put("id", t.id)
                                             put("date", t.date)
+                                            put("month", extractMonthKey(t.date))
                                             put("type", if (t.isIncome) "income" else "expense")
+                                            put("needGroup", if (!t.isIncome) classifyExpenseNeed(t.category).label else "")
                                             put("category", t.category)
                                             put("amount", t.amount)
                                             put("payment", t.payment)
@@ -557,6 +800,7 @@ fun FinanceAppScreen() {
                         }
                     }
                 }
+
                 TAB_INCOME -> {
                     item {
                         KpiCard("TỔNG THU RIÊNG", formatVnd(totalIncome), Color.White, EmeraldPrimary)
@@ -752,6 +996,7 @@ fun FinanceAppScreen() {
                     }
                 }
             }
+
             if (selectedTab != TAB_SHEET) {
                 item {
                     val sectionTitle = when (selectedTab) {
@@ -778,6 +1023,7 @@ fun FinanceAppScreen() {
                     }
                 } else {
                     items(displayedList, key = { it.id }) { item ->
+                        val needTag = if (!item.isIncome) " • ${classifyExpenseNeed(item.category).label}" else ""
                         Card(
                             shape = RoundedCornerShape(14.dp),
                             colors = CardDefaults.cardColors(containerColor = Color.White)
@@ -792,7 +1038,7 @@ fun FinanceAppScreen() {
                                 Column(modifier = Modifier.weight(1f)) {
                                     Text(item.desc, fontWeight = FontWeight.Bold, fontSize = 14.sp)
                                     Text(
-                                        "${item.date} • ${item.category} • ${item.payment}",
+                                        "${item.date} • ${item.category}$needTag • ${item.payment}",
                                         fontSize = 11.sp,
                                         color = Color(0xFF64748B)
                                     )
@@ -895,7 +1141,7 @@ fun EntryCard(
             OutlinedTextField(
                 value = category,
                 onValueChange = onCategoryChange,
-                label = { Text("Danh mục") },
+                label = { Text("Danh mục (VD: Ăn uống, Điện nước, Mua sắm...)") },
                 singleLine = true,
                 modifier = Modifier.fillMaxWidth()
             )
@@ -937,6 +1183,7 @@ fun EntryCard(
         }
     }
 }
+
 @Composable
 fun KpiCard(title: String, value: String, valueColor: Color, bgColor: Color) {
     Card(
