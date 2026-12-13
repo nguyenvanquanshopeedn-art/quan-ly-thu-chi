@@ -4,6 +4,9 @@ import android.app.Activity
 import android.content.Context
 import android.net.Uri
 import android.os.Bundle
+import android.security.keystore.KeyGenParameterSpec
+import android.security.keystore.KeyProperties
+import android.util.Base64
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
@@ -44,10 +47,17 @@ import org.json.JSONObject
 import java.io.File
 import java.net.HttpURLConnection
 import java.net.URL
+import java.nio.charset.StandardCharsets
+import java.security.KeyStore
 import java.text.NumberFormat
 import java.text.SimpleDateFormat
+import java.util.Calendar
 import java.util.Date
 import java.util.Locale
+import javax.crypto.Cipher
+import javax.crypto.KeyGenerator
+import javax.crypto.SecretKey
+import javax.crypto.spec.GCMParameterSpec
 import kotlin.math.abs
 
 data class TransactionItem(
@@ -67,13 +77,59 @@ enum class NeedGroup(val label: String) {
 }
 
 data class MonthlySummary(
-    val monthKey: String, // dạng YYYY-MM
+    val monthKey: String,
     val totalIncome: Long,
     val essentialExpense: Long,
     val flexibleExpense: Long
 ) {
     val totalExpense: Long get() = essentialExpense + flexibleExpense
     val balance: Long get() = totalIncome - totalExpense
+}
+
+object LocalVaultCrypto {
+    private const val ANDROID_KEYSTORE = "AndroidKeyStore"
+    private const val KEY_ALIAS = "quanly_thuchi_aes_key"
+    private const val TRANSFORMATION = "AES/GCM/NoPadding"
+    private const val GCM_TAG_BITS = 128
+
+    private fun getOrCreateKey(): SecretKey {
+        val keyStore = KeyStore.getInstance(ANDROID_KEYSTORE).apply { load(null) }
+        (keyStore.getEntry(KEY_ALIAS, null) as? KeyStore.SecretKeyEntry)?.let {
+            return it.secretKey
+        }
+        val keyGen = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, ANDROID_KEYSTORE)
+        val spec = KeyGenParameterSpec.Builder(
+            KEY_ALIAS,
+            KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT
+        )
+            .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
+            .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
+            .setRandomizedEncryptionRequired(true)
+            .build()
+        keyGen.init(spec)
+        return keyGen.generateKey()
+    }
+
+    fun encrypt(plainText: String): String {
+        val cipher = Cipher.getInstance(TRANSFORMATION)
+        cipher.init(Cipher.ENCRYPT_MODE, getOrCreateKey())
+        val iv = cipher.iv
+        val encrypted = cipher.doFinal(plainText.toByteArray(StandardCharsets.UTF_8))
+        val ivB64 = Base64.encodeToString(iv, Base64.NO_WRAP)
+        val ctB64 = Base64.encodeToString(encrypted, Base64.NO_WRAP)
+        return "$ivB64:$ctB64"
+    }
+
+    fun decrypt(payload: String): String {
+        val parts = payload.split(":")
+        require(parts.size == 2) { "Dữ liệu mã hóa không hợp lệ" }
+        val iv = Base64.decode(parts[0], Base64.NO_WRAP)
+        val cipherText = Base64.decode(parts[1], Base64.NO_WRAP)
+        val cipher = Cipher.getInstance(TRANSFORMATION)
+        val spec = GCMParameterSpec(GCM_TAG_BITS, iv)
+        cipher.init(Cipher.DECRYPT_MODE, getOrCreateKey(), spec)
+        return String(cipher.doFinal(cipherText), StandardCharsets.UTF_8)
+    }
 }
 
 private const val STORAGE_FILE = "transactions_data.json"
@@ -103,6 +159,22 @@ fun formatVnd(amount: Long): String {
 }
 
 fun todayStr(): String = SimpleDateFormat("yyyy-MM-dd", Locale.getDefault()).format(Date())
+
+fun yesterdayStr(): String {
+    val cal = Calendar.getInstance().apply { add(Calendar.DAY_OF_YEAR, -1) }
+    return SimpleDateFormat("yyyy-MM-dd", Locale.getDefault()).format(cal.time)
+}
+
+fun isValidDateStr(dateStr: String): Boolean {
+    val trimmed = dateStr.trim()
+    if (!trimmed.matches(Regex("\\d{4}-\\d{2}-\\d{2}"))) return false
+    return try {
+        val sdf = SimpleDateFormat("yyyy-MM-dd", Locale.getDefault()).apply { isLenient = false }
+        sdf.parse(trimmed) != null
+    } catch (_: Exception) {
+        false
+    }
+}
 
 fun extractMonthKey(dateStr: String): String {
     val trimmed = dateStr.trim()
@@ -158,31 +230,43 @@ fun parseCleanAmount(raw: String): Long {
     return digitsOnly.toLongOrNull()?.let { abs(it) } ?: 0L
 }
 
+private fun parseTransactionsJson(jsonStr: String): List<TransactionItem> {
+    val arr = JSONArray(jsonStr)
+    return (0 until arr.length()).mapNotNull { i ->
+        val obj = arr.optJSONObject(i) ?: return@mapNotNull null
+        val amount = parseCleanAmount(obj.opt("amount")?.toString() ?: "0")
+        val desc = obj.optString("desc", "").trim()
+        if (amount <= 0L || desc.isEmpty()) return@mapNotNull null
+        val isInc = when {
+            obj.has("isIncome") -> obj.optBoolean("isIncome", false)
+            else -> obj.optString("type", "expense") == "income"
+        }
+        TransactionItem(
+            id = obj.optLong("id", System.currentTimeMillis() + i),
+            date = obj.optString("date", todayStr()),
+            isIncome = isInc,
+            category = obj.optString("category", if (isInc) "Lương" else "Ăn uống"),
+            amount = amount,
+            payment = obj.optString("payment", "Chuyển khoản"),
+            desc = desc,
+            note = obj.optString("note", "")
+        )
+    }
+}
+
 fun loadTransactions(context: Context): List<TransactionItem> {
     return try {
         val file = File(context.filesDir, STORAGE_FILE)
         if (!file.exists()) return emptyList()
-        val arr = JSONArray(file.readText(Charsets.UTF_8))
-        (0 until arr.length()).mapNotNull { i ->
-            val obj = arr.optJSONObject(i) ?: return@mapNotNull null
-            val amount = parseCleanAmount(obj.opt("amount")?.toString() ?: "0")
-            val desc = obj.optString("desc", "").trim()
-            if (amount <= 0L || desc.isEmpty()) return@mapNotNull null
-            val isInc = when {
-                obj.has("isIncome") -> obj.optBoolean("isIncome", false)
-                else -> obj.optString("type", "expense") == "income"
-            }
-            TransactionItem(
-                id = obj.optLong("id", System.currentTimeMillis() + i),
-                date = obj.optString("date", todayStr()),
-                isIncome = isInc,
-                category = obj.optString("category", if (isInc) "Lương" else "Ăn uống"),
-                amount = amount,
-                payment = obj.optString("payment", "Chuyển khoản"),
-                desc = desc,
-                note = obj.optString("note", "")
-            )
+        val raw = file.readText(Charsets.UTF_8).trim()
+        if (raw.isEmpty()) return emptyList()
+
+        val plainJson = if (raw.startsWith("[") || raw.startsWith("{")) {
+            raw
+        } else {
+            LocalVaultCrypto.decrypt(raw)
         }
+        parseTransactionsJson(plainJson)
     } catch (_: Exception) {
         emptyList()
     }
@@ -205,7 +289,8 @@ fun saveTransactions(context: Context, list: List<TransactionItem>) {
                 put("note", item.note)
             })
         }
-        File(context.filesDir, STORAGE_FILE).writeText(arr.toString(2), Charsets.UTF_8)
+        val encryptedPayload = LocalVaultCrypto.encrypt(arr.toString(2))
+        File(context.filesDir, STORAGE_FILE).writeText(encryptedPayload, Charsets.UTF_8)
     } catch (_: Exception) {
     }
 }
@@ -405,8 +490,8 @@ fun FinanceAppScreen() {
 
     var transactions by remember { mutableStateOf(loadTransactions(context)) }
     var selectedTab by remember { mutableIntStateOf(TAB_SUMMARY) }
-    var selectedMonthFilter by remember { mutableStateOf<String?>(null) } // null = Tất cả tháng
-    var statusText by remember { mutableStateOf("Dữ liệu lưu trên máy (${STORAGE_FILE})") }
+    var selectedMonthFilter by remember { mutableStateOf<String?>(null) }
+    var statusText by remember { mutableStateOf("Mã hóa AES/GCM ($STORAGE_FILE)") }
 
     var googleEmail by remember {
         mutableStateOf(GoogleSignIn.getLastSignedInAccount(context)?.email ?: "")
@@ -439,12 +524,16 @@ fun FinanceAppScreen() {
         }
     }
 
+    // Form Thu (+) kèm ngày lựa chọn
+    var incDate by remember { mutableStateOf(todayStr()) }
     var incCategory by remember { mutableStateOf("Lương") }
     var incAmount by remember { mutableStateOf("") }
     var incPayment by remember { mutableStateOf("Chuyển khoản") }
     var incDesc by remember { mutableStateOf("") }
     var incNote by remember { mutableStateOf("") }
 
+    // Form Chi (-) kèm ngày lựa chọn
+    var expDate by remember { mutableStateOf(todayStr()) }
     var expCategory by remember { mutableStateOf("Ăn uống") }
     var expAmount by remember { mutableStateOf("") }
     var expPayment by remember { mutableStateOf("Tiền mặt") }
@@ -466,7 +555,7 @@ fun FinanceAppScreen() {
                 } else {
                     transactions = imported + transactions
                     saveTransactions(context, transactions)
-                    statusText = "Đã nhập ${imported.size} giao dịch từ file."
+                    statusText = "Đã nhập & mã hóa ${imported.size} giao dịch."
                 }
             } catch (_: Exception) {
                 statusText = "Lỗi khi đọc file sao lưu."
@@ -631,7 +720,6 @@ fun FinanceAppScreen() {
                         }
                     }
 
-                    // Phân bổ chi tiêu theo nhu cầu
                     item {
                         Card(
                             shape = RoundedCornerShape(16.dp),
@@ -688,7 +776,6 @@ fun FinanceAppScreen() {
                         }
                     }
 
-                    // Tổng hợp từng tháng
                     item {
                         Text(
                             "Tổng Hợp Theo Tháng",
@@ -809,6 +896,8 @@ fun FinanceAppScreen() {
                         EntryCard(
                             title = "Thêm Khoản Thu Mới (+)",
                             accentColor = EmeraldPrimary,
+                            date = incDate,
+                            onDateChange = { incDate = it },
                             category = incCategory,
                             onCategoryChange = { incCategory = it },
                             amount = incAmount,
@@ -827,9 +916,10 @@ fun FinanceAppScreen() {
                                     statusText = "Nhập Số tiền thu (>0) và Diễn giải trước khi lưu."
                                     return@EntryCard
                                 }
+                                val finalDate = if (isValidDateStr(incDate)) incDate.trim() else todayStr()
                                 val newItem = TransactionItem(
                                     id = System.currentTimeMillis(),
-                                    date = todayStr(),
+                                    date = finalDate,
                                     isIncome = true,
                                     category = incCategory.trim().ifBlank { "Lương" },
                                     amount = amt,
@@ -842,7 +932,7 @@ fun FinanceAppScreen() {
                                 incAmount = ""
                                 incDesc = ""
                                 incNote = ""
-                                statusText = "Đã lưu khoản thu vào bộ nhớ máy."
+                                statusText = "Đã lưu khoản thu ngày $finalDate."
                             }
                         )
                     }
@@ -856,6 +946,8 @@ fun FinanceAppScreen() {
                         EntryCard(
                             title = "Thêm Khoản Chi Mới (-)",
                             accentColor = ExpenseRed,
+                            date = expDate,
+                            onDateChange = { expDate = it },
                             category = expCategory,
                             onCategoryChange = { expCategory = it },
                             amount = expAmount,
@@ -874,9 +966,10 @@ fun FinanceAppScreen() {
                                     statusText = "Nhập Số tiền chi (>0) và Diễn giải trước khi lưu."
                                     return@EntryCard
                                 }
+                                val finalDate = if (isValidDateStr(expDate)) expDate.trim() else todayStr()
                                 val newItem = TransactionItem(
                                     id = System.currentTimeMillis(),
-                                    date = todayStr(),
+                                    date = finalDate,
                                     isIncome = false,
                                     category = expCategory.trim().ifBlank { "Ăn uống" },
                                     amount = amt,
@@ -889,7 +982,7 @@ fun FinanceAppScreen() {
                                 expAmount = ""
                                 expDesc = ""
                                 expNote = ""
-                                statusText = "Đã lưu khoản chi vào bộ nhớ máy."
+                                statusText = "Đã lưu khoản chi ngày $finalDate."
                             }
                         )
                     }
@@ -1119,6 +1212,8 @@ fun TabButton(
 fun EntryCard(
     title: String,
     accentColor: Color,
+    date: String,
+    onDateChange: (String) -> Unit,
     category: String,
     onCategoryChange: (String) -> Unit,
     amount: String,
@@ -1138,6 +1233,34 @@ fun EntryCard(
     ) {
         Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
             Text(title, fontWeight = FontWeight.Bold, fontSize = 16.sp, color = accentColor)
+
+            // Chọn nhanh ngày hoặc nhập YYYY-MM-DD
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                OutlinedButton(
+                    onClick = { onDateChange(todayStr()) },
+                    modifier = Modifier.weight(1f)
+                ) {
+                    Text("Hôm nay", fontSize = 12.sp)
+                }
+                OutlinedButton(
+                    onClick = { onDateChange(yesterdayStr()) },
+                    modifier = Modifier.weight(1f)
+                ) {
+                    Text("Hôm qua", fontSize = 12.sp)
+                }
+            }
+
+            OutlinedTextField(
+                value = date,
+                onValueChange = onDateChange,
+                label = { Text("Ngày giao dịch (YYYY-MM-DD)") },
+                placeholder = { Text("Ví dụ: 2026-12-13") },
+                singleLine = true,
+                modifier = Modifier.fillMaxWidth()
+            )
             OutlinedTextField(
                 value = category,
                 onValueChange = onCategoryChange,
